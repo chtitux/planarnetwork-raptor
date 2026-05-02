@@ -1,7 +1,7 @@
 import type { DayOfWeek, Trip } from "../gtfs/GTFS";
 import { type Interchange, RaptorAlgorithm, type TransfersByOrigin } from "./RaptorAlgorithm";
 import { QueueFactory } from "./QueueFactory";
-import { RouteScannerFactory, type TripsIndexedByRoute } from "./RouteScanner";
+import { RouteScannerFactory } from "./RouteScanner";
 import { getDateNumber } from "../query/DateUtil";
 import { ScanResultsFactory } from "./ScanResultsFactory";
 
@@ -31,6 +31,9 @@ export class RaptorAlgorithmFactory {
     const routeStopIndex = {};
     const routePath = {};
     const usefulTransfers = {};
+    // Tracks the maximum last-stop arrival time we've seen on each route so far.
+    // Lets getRouteId detect overtaking in O(1) instead of scanning the route's bucket.
+    const lastArrivalByRoute: Record<string, number> = {};
 
     if (date) {
       const dateNumber = getDateNumber(date);
@@ -42,22 +45,27 @@ export class RaptorAlgorithmFactory {
     trips.sort((a, b) => a.stopTimes[0].departureTime - b.stopTimes[0].departureTime);
 
     for (const trip of trips) {
-      const path = trip.stopTimes.map(s => s.stop);
-      const routeId = RaptorAlgorithmFactory.getRouteId(trip, tripsByRoute);
+      const stopTimes = trip.stopTimes;
+      const routeId = RaptorAlgorithmFactory.getRouteId(trip, lastArrivalByRoute);
 
       if (!routeStopIndex[routeId]) {
+        const n = stopTimes.length;
+        const path = new Array(n);
+        const stopIndex = {};
         tripsByRoute[routeId] = [];
-        routeStopIndex[routeId] = {};
+        routeStopIndex[routeId] = stopIndex;
         routePath[routeId] = path;
 
-        for (let i = path.length - 1; i >= 0; i--) {
-          routeStopIndex[routeId][path[i]] = i;
-          usefulTransfers[path[i]] = transfers[path[i]] || [];
-          interchange[path[i]] = interchange[path[i]] || RaptorAlgorithmFactory.DEFAULT_INTERCHANGE_TIME;
-          routesAtStop[path[i]] = routesAtStop[path[i]] || [];
+        for (let i = n - 1; i >= 0; i--) {
+          const stop = stopTimes[i].stop;
+          path[i] = stop;
+          stopIndex[stop] = i;
+          usefulTransfers[stop] = transfers[stop] || [];
+          interchange[stop] = interchange[stop] || RaptorAlgorithmFactory.DEFAULT_INTERCHANGE_TIME;
+          routesAtStop[stop] = routesAtStop[stop] || [];
 
-          if (trip.stopTimes[i].pickUp) {
-            routesAtStop[path[i]].push(routeId);
+          if (stopTimes[i].pickUp) {
+            routesAtStop[stop].push(routeId);
           }
         }
       }
@@ -76,16 +84,26 @@ export class RaptorAlgorithmFactory {
     );
   }
 
-  private static getRouteId(trip: Trip, tripsByRoute: TripsIndexedByRoute) {
-    const routeId = trip.stopTimes.map(s => s.stop + (s.pickUp ? 1 : 0) + (s.dropOff ? 1 : 0)).join();
+  private static getRouteId(trip: Trip, lastArrivalByRoute: Record<string, number>) {
+    const stopTimes = trip.stopTimes;
+    const n = stopTimes.length;
+    const parts = new Array<string>(n);
+    for (let i = 0; i < n; i++) {
+      const s = stopTimes[i];
+      parts[i] = s.stop + (s.pickUp ? "1" : "0") + (s.dropOff ? "1" : "0");
+    }
+    let routeId = parts.join();
 
-    for (const t of tripsByRoute[routeId] || []) {
-      const arrivalTimeA = trip.stopTimes[trip.stopTimes.length - 1].arrivalTime;
-      const arrivalTimeB = t.stopTimes[t.stopTimes.length - 1].arrivalTime;
+    const arrivalTimeA = stopTimes[n - 1].arrivalTime;
+    const lastArrival = lastArrivalByRoute[routeId];
 
-      if (arrivalTimeA < arrivalTimeB) {
-        return routeId + RaptorAlgorithmFactory.OVERTAKING_ROUTE_SUFFIX;
-      }
+    if (lastArrival !== undefined && arrivalTimeA < lastArrival) {
+      routeId += RaptorAlgorithmFactory.OVERTAKING_ROUTE_SUFFIX;
+    }
+
+    const previous = lastArrivalByRoute[routeId];
+    if (previous === undefined || arrivalTimeA > previous) {
+      lastArrivalByRoute[routeId] = arrivalTimeA;
     }
 
     return routeId;
